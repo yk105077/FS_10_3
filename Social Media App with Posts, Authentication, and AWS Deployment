@@ -1,0 +1,276 @@
+social-app/
+ ├─ backend/
+ │   ├─ package.json
+ │   ├─ server.js
+ │   ├─ controllers/
+ │   ├─ routes/
+ │   ├─ models/
+ │   └─ config/
+ └─ frontend/
+     ├─ package.json
+     └─ src/
+         ├─ components/
+         ├─ pages/
+         └─ services/
+4 — Key backend pieces
+package.json (backend)
+json
+Copy code
+{
+  "name": "social-backend",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "bcryptjs": "^2.4.3",
+    "jsonwebtoken": "^9.0.0",
+    "mongoose": "^7.0.0",
+    "aws-sdk": "^2.0.0",
+    "multer": "^1.4.5",
+    "cors": "^2.8.5"
+  }
+}
+server.js (minimal)
+js
+Copy code
+import express from 'express';
+import cors from 'cors';
+import mongoose from 'mongoose';
+import authRoutes from './routes/auth.js';
+import postRoutes from './routes/posts.js';
+import dotenv from 'dotenv';
+dotenv.config();
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+mongoose.connect(process.env.MONGO_URI)
+  .then(()=>console.log('MongoDB connected'));
+
+app.use('/api/auth', authRoutes);
+app.use('/api/posts', postRoutes);
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, ()=>console.log(`Server running ${PORT}`));
+models/User (Mongoose example)
+js
+Copy code
+import mongoose from 'mongoose';
+const UserSchema = new mongoose.Schema({
+  username: { type: String, unique: true },
+  email: { type: String, unique: true },
+  passwordHash: String,
+  role: { type: String, default: 'User' },
+  createdAt: { type: Date, default: Date.now }
+});
+export default mongoose.model('User', UserSchema);
+models/Post
+js
+Copy code
+import mongoose from 'mongoose';
+const PostSchema = new mongoose.Schema({
+  author: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  text: String,
+  imageUrl: String,
+  likes: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  comments: [{
+    user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    text: String,
+    createdAt: { type: Date, default: Date.now }
+  }],
+  createdAt: { type: Date, default: Date.now }
+});
+
+
+Example login route:
+
+js
+Copy code
+import express from 'express';
+import User from '../models/User.js';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+const router = express.Router();
+
+router.post('/login', async (req, res) => {
+  const { email, password } = req.body;
+  const user = await User.findOne({ email });
+  if (!user) return res.status(401).json({ message: 'Invalid creds' });
+  const valid = await bcrypt.compare(password, user.passwordHash);
+  if (!valid) return res.status(401).json({ message: 'Invalid creds' });
+
+  const accessToken = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '15m' });
+  const refreshToken = jwt.sign({ id: user._id }, process.env.JWT_REFRESH_SECRET, { expiresIn: '7d' });
+
+  // Optionally store refresh token in DB/Redis
+  res.json({ accessToken, refreshToken, user: { id: user._id, username: user.username }});
+});
+export default router;
+5 — Posts endpoints (examples)
+POST /api/posts — create post (auth required)
+
+GET /api/posts — list feed (pagination, sort by createdAt desc)
+
+GET /api/posts/:id — single post
+
+PUT /api/posts/:id — edit post (author only)
+
+DELETE /api/posts/:id — delete post (author or admin)
+
+POST /api/posts/:id/like — toggle like
+
+POST /api/posts/:id/comment — add comment
+
+Use middleware to attach req.user from JWT and check ownership.
+
+6 — Image upload (S3) flow
+Two common patterns:
+
+Direct upload via signed URL (recommended):
+
+Backend endpoint GET /api/uploads/signed-url?filename=... returns a presigned PUT URL from AWS SDK.
+
+Client uploads file directly to S3 using fetch/XHR to that URL.
+
+Client sends final post creation request with imageUrl (S3 URL).
+
+Upload via backend:
+
+Use multer to accept a multipart upload, backend uploads to S3 with aws-sdk. Simpler but adds load to backend.
+
+Signed URL example (Node):
+
+js
+Copy code
+import AWS from 'aws-sdk';
+const s3 = new AWS.S3({ region: process.env.AWS_REGION });
+
+router.get('/signed-url', verifyToken, (req, res) => {
+  const { filename, fileType } = req.query;
+  const params = { Bucket: process.env.S3_BUCKET, Key: filename, Expires: 60, ContentType: fileType };
+  const url = s3.getSignedUrl('putObject', params);
+  res.json({ uploadUrl: url, fileUrl: `https://${process.env.S3_BUCKET}.s3.amazonaws.com/${filename}` });
+});
+Frontend uploads via PUT to uploadUrl.
+
+7 — Frontend sketch (React)
+Pages/components:
+
+Auth/Login, Auth/Register
+
+Feed (list posts)
+
+PostCard (render post + like/comment)
+
+CreatePost (text + upload image)
+
+Profile
+
+Use axios with an Authorization header storing token in memory or httpOnly cookie (httpOnly cookies are more secure; storing tokens in localStorage is vulnerable to XSS).
+
+Axios example:
+
+js
+Copy code
+// services/api.js
+import axios from 'axios';
+const api = axios.create({ baseURL: process.env.REACT_APP_API_URL });
+api.interceptors.request.use(config => {
+  const token = localStorage.getItem('accessToken');
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+export default api;
+8 — Database choice
+MongoDB (Atlas) — flexible schema, good for rapid dev (already provided snippets).
+
+Postgres (RDS) — relational integrity, joins, transactions — better if relationships are complex.
+
+Use connection pooling. For Postgres, use pg or an ORM like Prisma or TypeORM.
+
+9 — Security & best practices
+Hash passwords (bcrypt) and never store plaintext.
+
+Use httpOnly secure cookies for tokens or short-lived access tokens + refresh tokens.
+
+Validate file types & sizes before uploading to S3.
+
+Rate limit auth routes (login) to defend against brute force (use express-rate-limit).
+
+Use CORS properly (allow only your frontend origin).
+
+Store secrets (JWT_SECRET, DB creds) in environment variables / AWS Secrets Manager.
+
+Use HTTPS (ACM + ALB).
+
+10 — Deployment on AWS (concise steps)
+Option A — ECS (recommended)
+Containerize backend and frontend (Docker).
+
+Push images to ECR.
+
+Create ECS Cluster (Fargate), tasks with your containers.
+
+Create service with desired count and attach to ALB target group.
+
+ALB handles HTTPS (create ACM cert and listener).
+
+Auto-scaling via ECS Service autoscaling policies.
+
+Option B — Elastic Beanstalk (quick)
+Zip app or point to Dockerfile.
+
+Create Beanstalk app + environment (single or multicontainer).
+
+Beanstalk creates load balancer and autoscaling.
+
+Option C — EC2 + ALB + ASG (full control)
+Create AMI / Launch template & user-data to run Docker or pm2.
+
+Create Auto Scaling Group & attach to ALB target group.
+
+ALB routes traffic & health checks.
+
+Additional:
+Host React on S3 + CloudFront for best performance, API on ECS.
+
+Use RDS (Postgres) in private subnet, only accessible from backend SG.
+
+Use IAM roles for services to access S3, Secrets Manager.
+
+11 — CI/CD (GitHub Actions snippet)
+yaml
+Copy code
+name: CI/CD
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: |
+          docker build -t ${{ env.ECR_BACKEND }} ./backend
+          aws ecr get-login-password | docker login --username AWS --password-stdin ${{ env.ECR_REGISTRY }}
+          docker push ${{ env.ECR_BACKEND }}
+      - name: Deploy to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ecs-taskdef.json
+          service: my-service
+          cluster: my-cluster
+          wait-for-service-stability: true
+    env:
+      ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
+      ECR_BACKEND: ${{ secrets.ECR_BACKEND }}
+      AWS_REGION: ap-south-1
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
